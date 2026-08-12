@@ -1,0 +1,108 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: microservices-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: microservices
+      POSTGRES_USER: app_user
+      POSTGRES_PASSWORD: app_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_user -d microservices"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+
+  nats:
+    image: nats:2.10-alpine
+    container_name: microservices-nats
+    restart: unless-stopped
+    command: ["-c", "/etc/nats/nats-server.conf", "-js"]
+    ports:
+      - "4222:4222"   # client connections
+      - "8222:8222"   # HTTP monitoring
+    volumes:
+      - ./nats/nats-server.conf:/etc/nats/nats-server.conf:ro
+      - nats_data:/data/jetstream
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+
+  user-service:
+    build:
+      context: ./services/user-service
+    container_name: microservices-user-service
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: "postgresql://app_user:app_password@postgres:5432/microservices?schema=public"
+      PORT: 3001
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-please-in-production}
+      JWT_EXPIRES_IN: "1h"
+      NATS_URL: "nats://nats:4222"
+      NATS_USER: events_user
+      NATS_PASSWORD: events_password
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    networks:
+      - backend
+
+  notification-service:
+    build:
+      context: ./services/notification-service
+    container_name: microservices-notification-service
+    restart: unless-stopped
+    environment:
+      PORT: 3002
+      NATS_URL: "nats://nats:4222"
+      NATS_USER: events_user
+      NATS_PASSWORD: events_password
+    ports:
+      - "3002:3002"
+    depends_on:
+      nats:
+        condition: service_healthy
+    networks:
+      - backend
+
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+    container_name: microservices-api-gateway
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      USER_SERVICE_URL: "http://user-service:3001"
+      NOTIFICATION_SERVICE_URL: "http://notification-service:3002"
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-please-in-production}
+      RATE_LIMIT_MAX: 100
+      RATE_LIMIT_WINDOW: "1 minute"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - user-service
+      - notification-service
+    networks:
+      - backend
+
+volumes:
+  postgres_data:
+  nats_data:
+
+networks:
+  backend:
+    driver: bridge
